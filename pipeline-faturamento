@@ -1,0 +1,144 @@
+name: pipeline-faturamento-convenios
+
+on:
+  # CI: a cada mudança
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # CD: janela de produção (domingo 02:00 Brasília = 05:00 UTC)
+  schedule:
+    - cron: "0 5 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Evita dois deploys simultâneos no mesmo ambiente
+concurrency:
+  group: faturamento-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------- INTEGRAÇÃO CONTÍNUA ----------
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: faturamento-build
+          path: dist/
+
+  testes-unitarios:
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run test:unit   # sem continue-on-error: se falhar, o pipeline para
+
+  testes-integracao:
+    runs-on: ubuntu-latest
+    needs: build
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.TEST_DB_PASSWORD }}
+        ports: ["5432:5432"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      # Integração com os convênios usa mocks/sandbox (nunca o sistema real)
+      - run: npm run test:integracao
+        env:
+          CONVENIOS_URL: ${{ vars.CONVENIOS_SANDBOX_URL }}
+          DB_PASSWORD: ${{ secrets.TEST_DB_PASSWORD }}
+
+  seguranca:
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm audit --audit-level=high
+
+  # ---------- ENTREGA CONTÍNUA: HOMOLOGAÇÃO AUTOMÁTICA ----------
+  deploy-homologacao:
+    runs-on: ubuntu-latest
+    needs: [testes-unitarios, testes-integracao, seguranca]
+    if: github.event_name != 'pull_request'
+    environment: homologacao
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: faturamento-build
+          path: dist/
+      - run: ./scripts/deploy.sh --env=homologacao
+        env:
+          DB_PASSWORD: ${{ secrets.HOMOLOG_DB_PASSWORD }}
+          CONVENIOS_API_KEY: ${{ secrets.HOMOLOG_CONVENIOS_API_KEY }}
+      - name: Smoke test em homologação
+        run: ./scripts/smoke-test.sh --env=homologacao
+
+  # ---------- PRODUÇÃO: só na janela, só com aprovação ----------
+  deploy-producao:
+    runs-on: ubuntu-latest
+    needs: deploy-homologacao
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    # "producao" exige aprovação manual (required reviewers) nas configurações do GitHub
+    environment: producao
+    timeout-minutes: 150   # nunca ultrapassa a janela de 3 h
+    steps:
+      - name: Verificar janela de manutenção (domingo, 2h às 5h, Brasília)
+        run: |
+          DIA=$(TZ=America/Sao_Paulo date +%u)           # 7 = domingo
+          HORA=$((10#$(TZ=America/Sao_Paulo date +%H)))
+          if [ "$DIA" -ne 7 ] || [ "$HORA" -lt 2 ] || [ "$HORA" -ge 5 ]; then
+            echo "Fora da janela de produção. Deploy bloqueado."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: faturamento-build
+          path: dist/
+
+      - name: Backup / ponto de restauração
+        run: ./scripts/backup.sh --env=producao
+
+      - name: Deploy em produção
+        id: deploy
+        run: ./scripts/deploy.sh --env=producao
+        env:
+          DB_PASSWORD: ${{ secrets.PROD_DB_PASSWORD }}
+          CONVENIOS_API_KEY: ${{ secrets.PROD_CONVENIOS_API_KEY }}
+
+      - name: Smoke test (inclui conectividade com os convênios)
+        run: ./scripts/smoke-test.sh --env=producao
+
+      - name: Rollback automático se o deploy ou o smoke test falharem
+        if: failure() && steps.deploy.outcome != 'skipped'
+        run: ./scripts/rollback.sh --env=producao
